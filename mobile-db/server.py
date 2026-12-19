@@ -138,18 +138,49 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.connection.settimeout(60)
         handle_request(self, activity_store if self.path == '/api/activity-sync' else store)
 
+SNAPSHOT_REQUEST_PATH = Path(os.environ.get('VIOLET_SNAPSHOT_REQUEST', '/content-data/.violet-snapshot-request'))
+SNAPSHOT_INTERVAL_SECONDS = max(0, int(os.environ.get('VIOLET_SNAPSHOT_INTERVAL_SECONDS', '0')))
+SNAPSHOT_RETRY_SECONDS = 60
+
+def refresh_step(
+    request,
+    output,
+    next_refresh,
+    retry_at,
+    interval=0,
+    retry_delay=SNAPSHOT_RETRY_SECONDS,
+    clock=time.monotonic,
+):
+    now = clock()
+    requested = request.exists()
+    missing = not output.exists() and retry_at is None
+    scheduled = next_refresh is not None and now >= next_refresh
+    retrying = retry_at is not None and now >= retry_at
+    if not (requested or missing or scheduled or retrying):
+        return False, next_refresh, retry_at
+    if requested:
+        request.unlink(missing_ok=True)
+    try:
+        make_snapshot()
+        done = clock()
+        return True, (done + interval if interval > 0 else None), None
+    except Exception as error:
+        print(f'Korean export failed: {error}', flush=True)
+        return False, next_refresh, clock() + retry_delay
+
 def refresh_loop():
-    request = Path('/content-data/.violet-snapshot-request')
-    next_refresh = 0.0
+    output = ROOT / 'rawdata-korean.db'
+    interval = SNAPSHOT_INTERVAL_SECONDS
+    next_refresh = (time.monotonic() + interval) if interval > 0 else None
+    retry_at = None
     while True:
-        now = time.monotonic()
-        if now >= next_refresh or request.exists():
-            request.unlink(missing_ok=True)
-            try:
-                make_snapshot()
-            except Exception as error:
-                print(f'Korean export failed: {error}', flush=True)
-            next_refresh = time.monotonic() + 3600
+        _, next_refresh, retry_at = refresh_step(
+            SNAPSHOT_REQUEST_PATH,
+            output,
+            next_refresh,
+            retry_at,
+            interval=interval,
+        )
         time.sleep(5)
 
 if __name__ == '__main__':
