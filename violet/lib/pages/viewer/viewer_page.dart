@@ -155,7 +155,7 @@ class _ViewerPageState extends State<ViewerPage> {
     WidgetsBinding.instance.removeObserver(_lifecycleEventHandler);
     _exitFullScreen();
 
-    ViewerContext.pop();
+    ViewerContext.pop(c);
     Get.delete<ViewerController>(tag: getxId);
 
     if (_nextPageTimer != null) _nextPageTimer!.cancel();

@@ -18,6 +18,7 @@ import 'package:violet/pages/viewer/viewer_page.dart';
 import 'package:violet/pages/viewer/viewer_page_provider.dart';
 import 'package:violet/server/violet_v2.dart';
 import 'package:violet/settings/settings.dart';
+import 'package:violet/thread/semaphore.dart';
 import 'package:violet/widgets/article_item/image_provider_manager.dart';
 
 const String heroKey = 'articleInfoHero';
@@ -138,7 +139,10 @@ Future<VioletImageProvider> getImageProvider(QueryResult queryResult) async {
     return await ProviderManager.get(id);
   }
 
-  final provider = await HentaiManager.getImageProvider(queryResult);
+  final provider = await HentaiManager.getImageProvider(
+    queryResult,
+    priority: Priority.urgent,
+  );
   await provider.init();
   ProviderManager.insert(id, provider);
 

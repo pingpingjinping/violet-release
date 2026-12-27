@@ -20,8 +20,13 @@ class EHentaiImageProvider extends VioletImageProvider {
   late List<String> imgUrls;
   late Semaphore pageThrottler;
   final Map<int, Future<String>> _pendingImageUrls = {};
-  final Future<String> Function(String url, {required bool bypassCache})
+  final Future<String> Function(
+    String url, {
+    required bool bypassCache,
+    required Priority priority,
+  })
   _requestImagePage;
+  final Priority defaultPriority;
   int imagesPerPage;
 
   EHentaiImageProvider({
@@ -30,9 +35,21 @@ class EHentaiImageProvider extends VioletImageProvider {
     required this.pagesUrl,
     required this.isEHentai,
     required this.imagesPerPage,
+    this.defaultPriority = Priority.normal,
     Future<String> Function(String url, {required bool bypassCache})?
     requestImagePage,
-  }) : _requestImagePage = requestImagePage ?? EHSession.requestString;
+    Future<String> Function(
+      String url, {
+      required bool bypassCache,
+      required Priority priority,
+    })?
+    requestImagePageWithPriority,
+  }) : _requestImagePage =
+           requestImagePageWithPriority ??
+           (requestImagePage != null
+               ? (url, {required bypassCache, required priority}) =>
+                     requestImagePage(url, bypassCache: bypassCache)
+               : EHSession.requestString);
 
   @override
   Future<void> init() async {
@@ -49,7 +66,10 @@ class EHentaiImageProvider extends VioletImageProvider {
 
   @override
   Future<List<String>> getSmallImagesUrl() async {
-    var phtml = await EHSession.requestString('${pagesUrl[0]}&inline_set=ts_l');
+    var phtml = await EHSession.requestString(
+      '${pagesUrl[0]}&inline_set=ts_l',
+      priority: defaultPriority,
+    );
     return EHParser.getThumbnailImages(phtml);
   }
 
@@ -66,13 +86,18 @@ class EHentaiImageProvider extends VioletImageProvider {
   }
 
   @override
-  Future<String> getImageUrl(int page) => _getImageUrl(page, refresh: false);
+  Future<String> getImageUrl(int page, {Priority? priority}) =>
+      _getImageUrl(page, refresh: false, priority: priority ?? defaultPriority);
 
   @override
-  Future<String> getImageUrlForRetry(int page) =>
-      _getImageUrl(page, refresh: true);
+  Future<String> getImageUrlForRetry(int page, {Priority? priority}) =>
+      _getImageUrl(page, refresh: true, priority: priority ?? defaultPriority);
 
-  Future<String> _getImageUrl(int page, {required bool refresh}) {
+  Future<String> _getImageUrl(
+    int page, {
+    required bool refresh,
+    required Priority priority,
+  }) {
     final existing = _pendingImageUrls[page];
     if (existing != null) return existing;
     if (!refresh && imgUrls[page].isNotEmpty) {
@@ -80,19 +105,28 @@ class EHentaiImageProvider extends VioletImageProvider {
     }
 
     // Share ongoing lookups while preserving the last URL if a refresh fails.
-    return _pendingImageUrls[page] = _resolveImageUrl(page, refresh: refresh)
-        .whenComplete(() {
+    return _pendingImageUrls[page] =
+        _resolveImageUrl(
+          page,
+          refresh: refresh,
+          priority: priority,
+        ).whenComplete(() {
           _pendingImageUrls.remove(page);
         });
   }
 
-  Future<String> _resolveImageUrl(int page, {required bool refresh}) async {
-    final release = await pageThrottler.acquire();
+  Future<String> _resolveImageUrl(
+    int page, {
+    required bool refresh,
+    required Priority priority,
+  }) async {
+    final release = await pageThrottler.acquire(priority);
     try {
       if (urls[page] == null) {
         final galleryPage = page ~/ imagesPerPage;
         final html = await EHSession.requestString(
           '${pagesUrl[galleryPage]}&inline_set=ts_m',
+          priority: priority,
         );
         final pages = EHParser.getImagesUrl(html);
         final firstIndex = galleryPage * imagesPerPage;
@@ -109,7 +143,11 @@ class EHentaiImageProvider extends VioletImageProvider {
     if (imagePageUrl == null) {
       throw StateError('Could not find ExHentai image page $page');
     }
-    final html = await _requestImagePage(imagePageUrl, bypassCache: refresh);
+    final html = await _requestImagePage(
+      imagePageUrl,
+      bypassCache: refresh,
+      priority: priority,
+    );
     final imageUrl = Settings.downloadEhRawImage.value
         ? HtmlUnescape().convert(EHParser.getOriginalImageAddress(html))
         : EHParser.getImageAddress(html);

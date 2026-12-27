@@ -237,6 +237,7 @@ class _VerticalViewerPageState extends State<VerticalViewerPage>
     if (retry == null &&
         c.visiblePageRecovery.stagedImageRetries &&
         Settings.hitomiNearbyFailedImageRecovery.value &&
+        !c.isLookaheadPrecaching &&
         visible.isNotEmpty) {
       final firstVisibleIndex = visible.reduce((a, b) => a < b ? a : b);
       final lastVisibleIndex = visible.reduce((a, b) => a > b ? a : b);

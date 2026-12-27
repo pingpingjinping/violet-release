@@ -7,8 +7,10 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:violet/component/downloadable.dart';
+import 'package:violet/context/viewer_context.dart';
 import 'package:violet/log/log.dart';
 
 part './isolate/core.dart';
@@ -36,6 +38,12 @@ class DownloadTaskStatus {
 }
 
 class IsolateDownloader {
+  static const int viewerActiveThreadLimit = 1;
+
+  IsolateDownloader({bool syncWithViewerContext = false})
+    : _syncWithViewerContext = syncWithViewerContext;
+
+  final bool _syncWithViewerContext;
   final ReceivePort _receivePort = ReceivePort();
   SendPort? _sendPort;
   late Isolate _isolate;
@@ -48,12 +56,22 @@ class IsolateDownloader {
   late HashSet<int> _erroredTask;
   late HashSet<int> _canceledTask;
   late int _threadCount;
+  bool _viewerThrottled = false;
+  VoidCallback? _viewerContextListener;
   late Map<int, IsolateDownloaderErrorUnit> _errorContent;
+
+  int get configuredThreadCount => _threadCount;
+  bool get isViewerThrottled => _viewerThrottled;
+  int get effectiveThreadCount => _viewerThrottled
+      ? (_threadCount < viewerActiveThreadLimit
+            ? _threadCount
+            : viewerActiveThreadLimit)
+      : _threadCount;
 
   static IsolateDownloader? _instance;
   static Future<IsolateDownloader> getInstance() async {
     if (_instance == null) {
-      _instance = IsolateDownloader();
+      _instance = IsolateDownloader(syncWithViewerContext: true);
       await _instance!.init();
     }
 
@@ -62,6 +80,13 @@ class IsolateDownloader {
 
   Future<void> init() async {
     await _initThreadCount();
+    if (_syncWithViewerContext) {
+      _viewerThrottled = ViewerContext.hasActiveOnlineViewer;
+      _viewerContextListener = () {
+        setViewerThrottled(ViewerContext.hasActiveOnlineViewer);
+      };
+      ViewerContext.onlineViewerActive.addListener(_viewerContextListener!);
+    }
     _receivePort.listen((dynamic message) => _listen(message));
     _isolate = await Isolate.spawn(
       _downloadIsolateRoutine,
@@ -106,7 +131,7 @@ class IsolateDownloader {
         SendPortData(
           type: SendPortType.init,
           data: IsolateDownloaderOption(
-            threadCount: _threadCount,
+            threadCount: effectiveThreadCount,
             maxRetryCount: 10,
           ),
         ),
@@ -136,8 +161,18 @@ class IsolateDownloader {
   void changeThreadCount(int threadCount) {
     threadCount = threadCount.clamp(1, 128);
     _threadCount = threadCount;
-    _sendPort!.send(
-      SendPortData(type: SendPortType.tasksize, data: threadCount),
+    _sendPoolSize();
+  }
+
+  void setViewerThrottled(bool throttled) {
+    if (_viewerThrottled == throttled) return;
+    _viewerThrottled = throttled;
+    _sendPoolSize();
+  }
+
+  void _sendPoolSize() {
+    _sendPort?.send(
+      SendPortData(type: SendPortType.tasksize, data: effectiveThreadCount),
     );
   }
 
@@ -149,7 +184,11 @@ class IsolateDownloader {
   }
 
   void close() {
-    _sendPort!.send(const SendPortData(type: SendPortType.terminate));
+    if (_viewerContextListener != null) {
+      ViewerContext.onlineViewerActive.removeListener(_viewerContextListener!);
+      _viewerContextListener = null;
+    }
+    _sendPort?.send(const SendPortData(type: SendPortType.terminate));
     _isolate.kill(priority: Isolate.immediate);
     _receivePort.close();
   }
