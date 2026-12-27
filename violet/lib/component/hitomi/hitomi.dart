@@ -7,12 +7,14 @@ class ImageList {
   final List<String> urls;
   final List<String> bigThumbnails;
   final List<String>? smallThumbnails;
+  final List<(int, int)?>? imageSizes;
   final Map<String, dynamic>? galleryMetadata;
 
   const ImageList({
     required this.urls,
     required this.bigThumbnails,
     this.smallThumbnails,
+    this.imageSizes,
     this.galleryMetadata,
   });
 }
