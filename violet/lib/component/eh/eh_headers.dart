@@ -5,6 +5,7 @@ import 'package:http/http.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:violet/component/eh/eh_parser.dart';
 import 'package:violet/network/wrapper.dart' as http;
+import 'package:violet/thread/semaphore.dart';
 
 class EHSession {
   static EHSession? tryLogin(String id, String pass) {
@@ -19,12 +20,14 @@ class EHSession {
   static Future<String> requestString(
     String url, {
     bool bypassCache = false,
+    Priority priority = Priority.normal,
   }) async {
     final cookie = await EHSession.cookie();
     return (await http.get(
       url,
       headers: {'Cookie': cookie ?? ''},
       bypassEhCache: bypassCache,
+      priority: priority,
     )).body;
   }
 

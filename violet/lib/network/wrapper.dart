@@ -4,6 +4,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/http.dart';
 import 'package:rhttp/rhttp.dart';
@@ -12,6 +13,8 @@ import 'package:violet/settings/settings.dart';
 import 'package:violet/thread/semaphore.dart';
 
 class HttpWrapper {
+  static const Duration defaultTimeout = Duration(seconds: 15);
+
   static String accept =
       'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7';
   static String userAgent =
@@ -21,6 +24,54 @@ class HttpWrapper {
   static Semaphore throttlerExHentai = Semaphore(maxCount: 1);
   static Semaphore throttlerEHentai = Semaphore(maxCount: 4);
   static Map<String, http.Response> cacheResponse = <String, http.Response>{};
+
+  static Future<http.Client>? _ehClient;
+  static Future<http.Client>? _scriptClient;
+
+  @visibleForTesting
+  static Future<http.Client> Function(HttpVersionPref)? debugClientFactory;
+
+  @visibleForTesting
+  static Future<http.Response> Function(
+    Uri url, {
+    Map<String, String>? headers,
+  })?
+  debugPlainGet;
+
+  static Future<http.Client> _sharedEhClient() =>
+      _ehClient ??= _createClient(HttpVersionPref.http3).catchError((
+        Object error,
+        StackTrace stack,
+      ) {
+        _ehClient = null;
+        Error.throwWithStackTrace(error, stack);
+      });
+
+  static Future<http.Client> _sharedScriptClient() =>
+      _scriptClient ??= _createClient(HttpVersionPref.http2).catchError((
+        Object error,
+        StackTrace stack,
+      ) {
+        _scriptClient = null;
+        Error.throwWithStackTrace(error, stack);
+      });
+
+  static Future<http.Client> _createClient(HttpVersionPref versionPref) {
+    final factory = debugClientFactory;
+    if (factory != null) return factory(versionPref);
+    return RhttpCompatibleClient.create(
+      settings: ClientSettings(httpVersionPref: versionPref),
+    );
+  }
+
+  @visibleForTesting
+  static void resetClientsForTesting() {
+    _ehClient = null;
+    _scriptClient = null;
+    debugClientFactory = null;
+    debugPlainGet = null;
+    cacheResponse.clear();
+  }
 
   static void applyConcurrencySettings() {
     throttlerExHentai.setMaxCount(
@@ -58,6 +109,7 @@ Future<http.Response> get(
   Map<String, String>? headers,
   Duration? timeout,
   bool bypassEhCache = false,
+  Priority priority = Priority.normal,
 }) async {
   if (url.contains('exhentai.org') || url.contains('e-hentai.org')) {
     return await _ehentaiGet(
@@ -65,13 +117,21 @@ Future<http.Response> get(
       headers: headers,
       timeout: timeout,
       bypassCache: bypassEhCache,
+      priority: priority,
     );
   } else if (_isScriptUrl(url)) {
     return await _scriptGet(url, headers: headers, timeout: timeout);
   }
 
   Logger.info('[Http Request] GET: $url');
-  final res = await http.get(Uri.parse(url), headers: headers);
+  final uri = Uri.parse(url);
+  final plainGet = HttpWrapper.debugPlainGet;
+  final request = plainGet != null
+      ? plainGet(uri, headers: headers)
+      : http.get(uri, headers: headers);
+  final res = Settings.ignoreTimeout.value
+      ? await request
+      : await request.timeout(timeout ?? HttpWrapper.defaultTimeout);
   if (res.statusCode != 200) {
     Logger.warning('[Http Response] CODE: ${res.statusCode}, GET: $url');
   }
@@ -103,6 +163,7 @@ Future<http.Response> _ehentaiGet(
   Map<String, String>? headers,
   Duration? timeout,
   required bool bypassCache,
+  required Priority priority,
 }) async {
   if (!bypassCache) {
     final cached = HttpWrapper.cacheResponse[url];
@@ -114,7 +175,7 @@ Future<http.Response> _ehentaiGet(
   final throttler = url.contains('exhentai.org')
       ? HttpWrapper.throttlerExHentai
       : HttpWrapper.throttlerEHentai;
-  final release = await throttler.acquire();
+  final release = await throttler.acquire(priority);
   try {
     // Another request may have filled the cache while we waited.
     if (!bypassCache) {
@@ -127,15 +188,11 @@ Future<http.Response> _ehentaiGet(
     // Keep retries bounded; never release the same semaphore permit twice.
     for (var attempt = 0; attempt < 3; attempt++) {
       try {
-        final client = await RhttpCompatibleClient.create(
-          settings: const ClientSettings(
-            httpVersionPref: HttpVersionPref.http3,
-          ),
-        );
+        final client = await HttpWrapper._sharedEhClient();
         final request = client.get(Uri.parse(url), headers: headers);
         final response = Settings.ignoreTimeout.value
             ? await request
-            : await request.timeout(timeout ?? const Duration(seconds: 15));
+            : await request.timeout(timeout ?? HttpWrapper.defaultTimeout);
         if (response.statusCode != 200) {
           Logger.warning(
             '[Http Response] CODE: ${response.statusCode}, GET: $url',
@@ -170,15 +227,11 @@ Future<http.Response> _scriptGet(
     return HttpWrapper.cacheResponse[url]!;
   }
 
-  Response res;
-  final client = await RhttpCompatibleClient.create(
-    settings: const ClientSettings(httpVersionPref: HttpVersionPref.http2),
-  );
-  if (timeout == null || Settings.ignoreTimeout.value) {
-    res = await client.get(Uri.parse(url), headers: headers);
-  } else {
-    res = await client.get(Uri.parse(url), headers: headers).timeout(timeout);
-  }
+  final client = await HttpWrapper._sharedScriptClient();
+  final request = client.get(Uri.parse(url), headers: headers);
+  final Response res = Settings.ignoreTimeout.value
+      ? await request
+      : await request.timeout(timeout ?? HttpWrapper.defaultTimeout);
 
   if (res.statusCode != 200) {
     Logger.warning('[Http Response] CODE: ${res.statusCode}, GET: $url');

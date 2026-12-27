@@ -3,7 +3,10 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:violet/component/downloadable.dart';
+import 'package:violet/context/viewer_context.dart';
 import 'package:violet/downloader/isolate_downloader.dart';
+import 'package:violet/pages/viewer/viewer_controller.dart';
+import 'package:violet/pages/viewer/viewer_page_provider.dart';
 import 'package:violet/services/download_work_queue.dart';
 
 void main() {
@@ -322,4 +325,144 @@ void main() {
       }
     },
   );
+
+  test(
+    'Downloader throttles to 1 thread while online viewer is open and resumes queued work when closed',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'violet-viewer-throttle-test-',
+      );
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final started = <String>[];
+      final headersSeen = <String, String?>{};
+      final firstStarted = Completer<void>();
+      final allStarted = Completer<void>();
+      final release = Completer<void>();
+      final serving = server.listen((request) async {
+        started.add(request.uri.path);
+        headersSeen[request.uri.path] = request.headers.value('x-task');
+        if (started.length == 1 && !firstStarted.isCompleted) {
+          firstStarted.complete();
+        }
+        if (started.length == 3 && !allStarted.isCompleted) {
+          allStarted.complete();
+        }
+        await release.future;
+        request.response.add(List<int>.filled(64, 7));
+        await request.response.close();
+      });
+
+      final localViewer = _FakeViewerController(
+        ViewerPageProvider(
+          uris: const ['a'],
+          useFileSystem: true,
+          useProvider: false,
+          id: 1,
+          title: 'local',
+        ),
+      );
+      final onlineViewerA = _FakeViewerController(
+        ViewerPageProvider(
+          uris: const ['a'],
+          useFileSystem: false,
+          useProvider: true,
+          id: 2,
+          title: 'online-a',
+        ),
+      );
+      final onlineViewerB = _FakeViewerController(
+        ViewerPageProvider(
+          uris: const ['a'],
+          useFileSystem: false,
+          useProvider: true,
+          id: 3,
+          title: 'online-b',
+        ),
+      );
+
+      final downloader = IsolateDownloader(syncWithViewerContext: true);
+      try {
+        await downloader.init();
+        while (!downloader.isReady()) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        downloader.changeThreadCount(3);
+        expect(downloader.configuredThreadCount, 3);
+        expect(downloader.effectiveThreadCount, 3);
+
+        // Local file viewer should not throttle downloads.
+        ViewerContext.push(localViewer);
+        expect(ViewerContext.hasActiveOnlineViewer, isFalse);
+        expect(downloader.effectiveThreadCount, 3);
+
+        // Opening an online viewer throttles effective concurrency to 1.
+        ViewerContext.push(onlineViewerA);
+        expect(ViewerContext.hasActiveOnlineViewer, isTrue);
+        expect(downloader.isViewerThrottled, isTrue);
+        expect(downloader.effectiveThreadCount, 1);
+
+        // Updating settings while throttled preserves configured count.
+        downloader.changeThreadCount(4);
+        expect(downloader.configuredThreadCount, 4);
+        expect(downloader.effectiveThreadCount, 1);
+
+        final doneCount = <String>[];
+        final allDone = Completer<void>();
+        for (final name in ['one', 'two', 'three']) {
+          final task = DownloadTask(
+            url: 'http://127.0.0.1:${server.port}/$name',
+            downloadPath: '${root.path}/$name',
+            headers: {'x-task': name},
+          );
+          task.completeCallback = () {
+            doneCount.add(name);
+            if (doneCount.length == 3 && !allDone.isCompleted) {
+              allDone.complete();
+            }
+          };
+          downloader.appendTask(task);
+        }
+
+        await firstStarted.future.timeout(const Duration(seconds: 5));
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        expect(started, ['/one']);
+
+        // Pushing a replacement online viewer and popping the old one keeps
+        // throttling active until every online viewer closes.
+        ViewerContext.push(onlineViewerB);
+        ViewerContext.pop(onlineViewerA);
+        expect(ViewerContext.hasActiveOnlineViewer, isTrue);
+        expect(downloader.effectiveThreadCount, 1);
+
+        // Closing the last online viewer restores full concurrency and
+        // immediately starts the remaining queued tasks.
+        ViewerContext.pop(onlineViewerB);
+        expect(ViewerContext.hasActiveOnlineViewer, isFalse);
+        expect(downloader.effectiveThreadCount, 4);
+
+        await allStarted.future.timeout(const Duration(seconds: 5));
+        expect(started.toSet(), {'/one', '/two', '/three'});
+
+        release.complete();
+        await allDone.future.timeout(const Duration(seconds: 5));
+        expect(headersSeen, {'/one': 'one', '/two': 'two', '/three': 'three'});
+      } finally {
+        ViewerContext.pop(onlineViewerA);
+        ViewerContext.pop(onlineViewerB);
+        ViewerContext.pop(localViewer);
+        if (!release.isCompleted) release.complete();
+        downloader.close();
+        await serving.cancel();
+        await server.close(force: true);
+        await root.delete(recursive: true);
+      }
+    },
+  );
+}
+
+class _FakeViewerController extends Fake implements ViewerController {
+  _FakeViewerController(this.provider);
+
+  @override
+  final ViewerPageProvider provider;
 }

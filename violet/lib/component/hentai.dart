@@ -20,6 +20,7 @@ import 'package:violet/network/wrapper.dart' as http;
 import 'package:violet/script/script_manager.dart';
 import 'package:violet/settings/settings.dart';
 import 'package:violet/services/metadata_repair.dart';
+import 'package:violet/thread/semaphore.dart';
 
 class SearchResult {
   final List<QueryResult> results;
@@ -363,7 +364,10 @@ class HentaiManager {
     return QueryResult(result: meta);
   }
 
-  static Future<VioletImageProvider> getImageProvider(QueryResult qr) async {
+  static Future<VioletImageProvider> getImageProvider(
+    QueryResult qr, {
+    Priority priority = Priority.normal,
+  }) async {
     final route = Settings.routingRule;
 
     for (int i = 0; i < route.length; i++) {
@@ -371,9 +375,12 @@ class HentaiManager {
         switch (route[i]) {
           case 'EHentai':
             {
-              final ehash = qr.ehash() ?? await tryGetEhHash(qr.id(), false);
+              final ehash =
+                  qr.ehash() ??
+                  await tryGetEhHash(qr.id(), false, priority: priority);
               final html = await EHSession.requestString(
                 'https://e-hentai.org/g/${qr.id()}/$ehash/?p=0&inline_set=ts_m',
+                priority: priority,
               );
               final article = EHParser.parseArticleData(html);
               await _captureEhMetadata(qr, html, article, ehash);
@@ -387,14 +394,18 @@ class HentaiManager {
                 ),
                 isEHentai: true,
                 imagesPerPage: article.imagesPerPage,
+                defaultPriority: priority,
               );
             }
 
           case 'ExHentai':
             {
-              final ehash = qr.ehash() ?? await tryGetEhHash(qr.id(), true);
+              final ehash =
+                  qr.ehash() ??
+                  await tryGetEhHash(qr.id(), true, priority: priority);
               final html = await EHSession.requestString(
                 'https://exhentai.org/g/${qr.id()}/$ehash/?p=0&inline_set=ts_m',
+                priority: priority,
               );
               final article = EHParser.parseArticleData(html);
               await _captureEhMetadata(qr, html, article, ehash);
@@ -408,6 +419,7 @@ class HentaiManager {
                 ),
                 isEHentai: false,
                 imagesPerPage: article.imagesPerPage,
+                defaultPriority: priority,
               );
             }
 
@@ -683,7 +695,11 @@ class HentaiManager {
   }
 }
 
-Future<String> tryGetEhHash(int id, bool onExh) async {
+Future<String> tryGetEhHash(
+  int id,
+  bool onExh, {
+  Priority priority = Priority.normal,
+}) async {
   String? ehash;
 
   final urls = [
@@ -694,7 +710,7 @@ Future<String> tryGetEhHash(int id, bool onExh) async {
 
   for (String url in urls) {
     try {
-      final listHtml = await EHSession.requestString(url);
+      final listHtml = await EHSession.requestString(url, priority: priority);
       final href = parse(
         listHtml,
       ).querySelector('a[href*="/g/$id/"]')?.attributes['href'];

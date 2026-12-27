@@ -28,6 +28,18 @@ import 'package:violet/component/image_provider.dart';
   return (retries: 2, interval: const Duration(milliseconds: 300));
 }
 
+const _defaultRequestTimeout = Duration(seconds: 15);
+const _defaultReceiveTimeout = Duration(seconds: 30);
+const _defaultNotFoundRetryDelay = Duration(milliseconds: 50);
+
+void _configureSharedImageHttpClient() {
+  if (kIsWeb || debugNetworkImageHttpClientProvider != null) return;
+  final client = ExtendedNetworkImageProvider.httpClient;
+  if (client is HttpClient) {
+    client.connectionTimeout ??= _defaultRequestTimeout;
+  }
+}
+
 ImageProvider<Object> onlineViewerImageProvider(
   VioletImageProvider? provider,
   String url, {
@@ -35,10 +47,16 @@ ImageProvider<Object> onlineViewerImageProvider(
   bool cache = true,
   int? retries,
   Duration? interval,
+  Duration? requestTimeout,
+  Duration? receiveTimeout,
+  Duration? notFoundRetryDelay,
 }) {
+  _configureSharedImageHttpClient();
   final policy = onlineImageRetryPolicy(provider);
   final retryCount = retries ?? policy.retries;
   final retryInterval = interval ?? policy.interval;
+  final effectiveRequestTimeout = requestTimeout ?? _defaultRequestTimeout;
+  final effectiveReceiveTimeout = receiveTimeout ?? _defaultReceiveTimeout;
   if (provider is HitomiImageProvider) {
     return _HitomiViewerImageProvider(
       url,
@@ -46,6 +64,9 @@ ImageProvider<Object> onlineViewerImageProvider(
       cache: cache,
       retries: retryCount,
       interval: retryInterval,
+      requestTimeout: effectiveRequestTimeout,
+      receiveTimeout: effectiveReceiveTimeout,
+      notFoundRetryDelay: notFoundRetryDelay ?? _defaultNotFoundRetryDelay,
     );
   }
   return ExtendedNetworkImageProvider(
@@ -54,15 +75,20 @@ ImageProvider<Object> onlineViewerImageProvider(
     cache: cache,
     retries: retryCount,
     timeRetry: retryInterval,
+    timeLimit: effectiveReceiveTimeout,
   );
 }
 
 // ExtendedNetworkImageProvider discards HTTP errors before the widget can
-// distinguish a 404 from other failures. Handle the status during the GET.
+// distinguish a 404 or transient overload (503/429) from other failures.
+// Handle statuses, backoff, and timeouts directly during the GET.
 class _HitomiViewerImageProvider
     extends ImageProvider<_HitomiViewerImageProvider>
     with ExtendedImageProvider<_HitomiViewerImageProvider> {
   static const _notFoundRetries = 20;
+  static const _transientStatusRetries = 6;
+  static const _timeoutRetries = 3;
+  static const _maxTransientBackoff = Duration(seconds: 2);
 
   const _HitomiViewerImageProvider(
     this.url, {
@@ -70,6 +96,9 @@ class _HitomiViewerImageProvider
     required this.cache,
     required this.retries,
     required this.interval,
+    required this.requestTimeout,
+    required this.receiveTimeout,
+    required this.notFoundRetryDelay,
   });
 
   final String url;
@@ -77,6 +106,21 @@ class _HitomiViewerImageProvider
   final bool cache;
   final int retries;
   final Duration interval;
+  final Duration requestTimeout;
+  final Duration receiveTimeout;
+  final Duration notFoundRetryDelay;
+
+  static bool _isTransientHttpStatus(int statusCode) =>
+      statusCode == HttpStatus.tooManyRequests ||
+      statusCode == HttpStatus.internalServerError ||
+      statusCode == HttpStatus.badGateway ||
+      statusCode == HttpStatus.serviceUnavailable ||
+      statusCode == HttpStatus.gatewayTimeout;
+
+  Duration _transientBackoff(int attempt) {
+    final scaled = Duration(milliseconds: interval.inMilliseconds * attempt);
+    return scaled > _maxTransientBackoff ? _maxTransientBackoff : scaled;
+  }
 
   @override
   bool get cacheRawData => false;
@@ -125,18 +169,7 @@ class _HitomiViewerImageProvider
           // Try the network when the disk cache is unavailable or unreadable.
         }
       }
-      final response = await _getResponse(Uri.base.resolve(url));
-      final bytes = await consolidateHttpClientResponseBytes(
-        response,
-        onBytesReceived: (received, total) {
-          chunks.add(
-            ImageChunkEvent(
-              cumulativeBytesLoaded: received,
-              expectedTotalBytes: total,
-            ),
-          );
-        },
-      );
+      final bytes = await _fetchBytes(Uri.base.resolve(url), chunks);
       final codec = await instantiateImageCodec(bytes, decode);
       if (cached != null) {
         try {
@@ -152,35 +185,92 @@ class _HitomiViewerImageProvider
     }
   }
 
-  Future<HttpClientResponse> _getResponse(Uri uri) async {
+  Future<Uint8List> _fetchBytes(
+    Uri uri,
+    StreamController<ImageChunkEvent> chunks,
+  ) async {
     final client = ExtendedNetworkImageProvider.httpClient as HttpClient;
     var notFoundRetries = 0;
-    final response = await RetryHelper.tryRun(
-      () async {
-        while (true) {
-          final request = await client.getUrl(uri);
-          headers?.forEach(request.headers.set);
-          final response = await request.close();
-          if (response.statusCode != HttpStatus.notFound ||
-              notFoundRetries == _notFoundRetries) {
-            return response;
+    var transientStatusRetries = 0;
+    var timeoutRetries = 0;
+    var transportRetries = 0;
+
+    while (true) {
+      HttpClientRequest? request;
+      try {
+        request = await client.getUrl(uri).timeout(requestTimeout);
+        headers?.forEach(request.headers.set);
+        final response = await request.close().timeout(requestTimeout);
+        final statusCode = response.statusCode;
+
+        if (statusCode == HttpStatus.notFound) {
+          await response.drain<void>();
+          if (notFoundRetries >= _notFoundRetries) {
+            throw NetworkImageLoadException(statusCode: statusCode, uri: uri);
           }
           notFoundRetries++;
-          await response.drain<void>();
+          if (notFoundRetryDelay > Duration.zero) {
+            await Future<void>.delayed(notFoundRetryDelay);
+          }
+          continue;
         }
-      },
-      retries: retries,
-      timeRetry: interval,
-    );
-    if (response == null) throw StateError('Failed to load $url.');
-    if (response.statusCode != HttpStatus.ok) {
-      await response.drain<void>();
-      throw NetworkImageLoadException(
-        statusCode: response.statusCode,
-        uri: uri,
-      );
+
+        if (_isTransientHttpStatus(statusCode)) {
+          await response.drain<void>();
+          if (transientStatusRetries >= _transientStatusRetries) {
+            throw NetworkImageLoadException(statusCode: statusCode, uri: uri);
+          }
+          transientStatusRetries++;
+          await Future<void>.delayed(_transientBackoff(transientStatusRetries));
+          continue;
+        }
+
+        if (statusCode != HttpStatus.ok) {
+          await response.drain<void>();
+          throw NetworkImageLoadException(statusCode: statusCode, uri: uri);
+        }
+
+        final bytes = await consolidateHttpClientResponseBytes(
+          response,
+          onBytesReceived: (received, total) {
+            chunks.add(
+              ImageChunkEvent(
+                cumulativeBytesLoaded: received,
+                expectedTotalBytes: total,
+              ),
+            );
+          },
+        ).timeout(receiveTimeout);
+        if (bytes.isEmpty) {
+          throw StateError('Empty image response for $uri.');
+        }
+        return bytes;
+      } on NetworkImageLoadException {
+        rethrow;
+      } on TimeoutException {
+        _safeAbort(request);
+        if (timeoutRetries >= _timeoutRetries || transportRetries >= retries) {
+          rethrow;
+        }
+        timeoutRetries++;
+        transportRetries++;
+        await Future<void>.delayed(interval);
+      } catch (_) {
+        _safeAbort(request);
+        if (transportRetries >= retries) rethrow;
+        transportRetries++;
+        await Future<void>.delayed(interval);
+      }
     }
-    return response;
+  }
+
+  static void _safeAbort(HttpClientRequest? request) {
+    if (request == null) return;
+    try {
+      request.abort();
+    } catch (_) {
+      // Ignore abort errors on already-closed or test-fake requests.
+    }
   }
 
   @override
@@ -190,8 +280,17 @@ class _HitomiViewerImageProvider
       mapEquals(headers, other.headers) &&
       cache == other.cache &&
       retries == other.retries &&
-      interval == other.interval;
+      interval == other.interval &&
+      requestTimeout == other.requestTimeout &&
+      receiveTimeout == other.receiveTimeout;
 
   @override
-  int get hashCode => Object.hash(url, cache, retries, interval);
+  int get hashCode => Object.hash(
+    url,
+    cache,
+    retries,
+    interval,
+    requestTimeout,
+    receiveTimeout,
+  );
 }

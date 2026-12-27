@@ -13,6 +13,7 @@ class Semaphore {
   int maxCount;
 
   int _currentCount = 0;
+  int _sequence = 0;
 
   Semaphore({required this.maxCount});
 
@@ -27,15 +28,16 @@ class Semaphore {
   void _drainWaitQueue() {
     while (_currentCount < maxCount && _waitQueue.isNotEmpty) {
       _currentCount++;
-      final completer = _waitQueue.removeFirst();
-      completer.$2.complete(CallOnce(release));
+      final entry = _waitQueue.removeFirst();
+      entry.$3.complete(CallOnce(release));
     }
   }
 
-  final PriorityQueue<(Priority, Completer<CallOnce>)> _waitQueue =
-      PriorityQueue<(Priority, Completer<CallOnce>)>(
-        (a, b) => a.$1.index.compareTo(b.$1.index),
-      );
+  final PriorityQueue<(Priority, int, Completer<CallOnce>)> _waitQueue =
+      PriorityQueue<(Priority, int, Completer<CallOnce>)>((a, b) {
+        final byPriority = a.$1.index.compareTo(b.$1.index);
+        return byPriority != 0 ? byPriority : a.$2.compareTo(b.$2);
+      });
 
   Future<CallOnce> acquire([Priority priority = Priority.normal]) {
     var completer = Completer<CallOnce>();
@@ -44,7 +46,7 @@ class Semaphore {
       _currentCount++;
       completer.complete(CallOnce(release));
     } else {
-      _waitQueue.add((priority, completer));
+      _waitQueue.add((priority, _sequence++, completer));
     }
 
     return completer.future;
@@ -55,7 +57,7 @@ class Semaphore {
   }
 
   void dropUrgents() {
-    while (_waitQueue.first.$1 == Priority.urgent) {
+    while (_waitQueue.isNotEmpty && _waitQueue.first.$1 == Priority.urgent) {
       _waitQueue.removeFirst();
     }
   }

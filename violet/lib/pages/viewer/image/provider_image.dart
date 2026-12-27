@@ -142,7 +142,7 @@ class _ProviderImageState extends State<ProviderImage> {
                 });
 
                 try {
-                  await c.refreshFailedImages();
+                  await c.refreshFailedImages(priorityIndex: widget.index);
                 } finally {
                   if (mounted) {
                     setState(() {

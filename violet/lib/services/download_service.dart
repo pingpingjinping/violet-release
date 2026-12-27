@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:violet/component/hentai.dart';
 import 'package:violet/component/downloadable.dart';
+import 'package:violet/context/viewer_context.dart';
 import 'package:flutter/services.dart';
 import 'package:violet/database/query.dart';
 import 'package:violet/database/user/download.dart';
@@ -45,6 +46,7 @@ class DownloadService {
   final Set<int> _checkingCompletedRecovery = <int>{};
   final Queue<GalleryDownloadProgress> _metadataPending = Queue();
   int _metadataActive = 0;
+  bool _viewerListenerAttached = false;
   Future<void>? _initializing;
   final _submission = Lock();
   late final queue = DownloadWorkQueue(
@@ -68,6 +70,10 @@ class DownloadService {
     while (!downloader.isReady()) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
+    if (!_viewerListenerAttached) {
+      _viewerListenerAttached = true;
+      ViewerContext.onlineViewerActive.addListener(_handleOnlineViewerChanged);
+    }
     await Download.getInstance();
     final prefs = await SharedPreferences.getInstance();
     queue.setMaxConcurrent(prefs.getInt('gallery_concurrent_downloads') ?? 2);
@@ -83,6 +89,12 @@ class DownloadService {
         item.result = {...item.result, 'State': 6};
         await item.update();
       }
+    }
+  }
+
+  void _handleOnlineViewerChanged() {
+    if (!ViewerContext.hasActiveOnlineViewer) {
+      _pumpMetadata();
     }
   }
 
@@ -217,6 +229,7 @@ class DownloadService {
   /// Resolve titles and covers without waiting for a gallery download slot.
   /// Metadata requests are limited independently of image downloads.
   void _pumpMetadata() {
+    if (ViewerContext.hasActiveOnlineViewer) return;
     while (_metadataActive < 2 && _metadataPending.isNotEmpty) {
       final job = _metadataPending.removeFirst();
       _metadataActive++;

@@ -105,37 +105,29 @@ late int _maxRetryCount;
 late SendPort _sendPort;
 late Queue<IsolateDownloaderTask> _dqueue;
 late Map<int, IsolateDownloaderTask> _workingMap;
+Dio? _dio;
+
+Dio _createSharedDio() {
+  return Dio(
+    BaseOptions(
+      contentType: Headers.formUrlEncodedContentType,
+      validateStatus: (status) => true,
+      connectTimeout: const Duration(seconds: 15),
+      receiveTimeout: const Duration(seconds: 30),
+    ),
+  );
+}
 
 Future<void> _processTask(IsolateDownloaderTask task) async {
   _sendPort.send(ReceivePortData(type: ReceivePortType.append, data: task.id));
 
-  var options = BaseOptions(
-    contentType: Headers.formUrlEncodedContentType,
-    validateStatus: (status) => true,
-    connectTimeout: const Duration(seconds: 15),
-    receiveTimeout: const Duration(seconds: 30),
-  );
-  var dio = Dio(options);
-
-  for (var kv in task.header.entries) {
-    dio.options.headers[kv.key] = kv.value;
-  }
-
-  // dio.interceptors.add(DioCacheManager(
-  //   CacheConfig(
-  //     skipDiskCache: true,
-  //     maxMemoryCacheCount: 1000,
-  //   ),
-  // ).interceptor as Interceptor);
+  final dio = _dio ??= _createSharedDio();
 
   try {
     var retryCount = 0;
     var finished = false;
 
-    Future<bool> scheduleRetry({
-      required int code,
-      String? reason,
-    }) async {
+    Future<bool> scheduleRetry({required int code, String? reason}) async {
       if (retryCount >= _maxRetryCount) {
         return false;
       }
@@ -164,6 +156,7 @@ Future<void> _processTask(IsolateDownloaderTask task) async {
         final res = await dio.download(
           task.url,
           task.fullpath,
+          options: Options(headers: Map<String, dynamic>.from(task.header)),
           cancelToken: task.cancelToken,
           deleteOnError: true,
           onReceiveProgress: (count, total) {
@@ -201,10 +194,7 @@ Future<void> _processTask(IsolateDownloaderTask task) async {
 
         // 503 is normally temporary, so retry it just like a network stall.
         if (res.statusCode == 503) {
-          if (!await scheduleRetry(
-            code: 503,
-            reason: 'service_unavailable',
-          )) {
+          if (!await scheduleRetry(code: 503, reason: 'service_unavailable')) {
             break;
           }
           continue;
@@ -273,8 +263,7 @@ Future<void> _processTask(IsolateDownloaderTask task) async {
 }
 
 void _resolveQueue() {
-  if (_dqueue.isEmpty) return;
-  if (_taskCurrentCount < _maxTaskCount) {
+  while (_dqueue.isNotEmpty && _taskCurrentCount < _maxTaskCount) {
     _taskCurrentCount += 1;
     final itask = _dqueue.removeFirst();
     _workingMap[itask.id] = itask;
@@ -290,9 +279,11 @@ void _appendTask(IsolateDownloaderTask task) {
 }
 
 void _initIsolateDownloader(IsolateDownloaderOption option) {
+  _dio?.close(force: true);
+  _dio = _createSharedDio();
   _dqueue = Queue<IsolateDownloaderTask>();
   _workingMap = <int, IsolateDownloaderTask>{};
-  _maxTaskCount = option.threadCount;
+  _maxTaskCount = option.threadCount.clamp(1, 128).toInt();
   _maxRetryCount = option.maxRetryCount.clamp(1, 100).toInt();
 }
 
@@ -307,10 +298,13 @@ void _terminate() {
   for (var value in _workingMap.values) {
     value.cancelToken!.cancel();
   }
+  _dio?.close(force: true);
+  _dio = null;
 }
 
 void _modifyTaskPoolSize(int sz) {
-  _maxTaskCount = sz;
+  _maxTaskCount = sz.clamp(1, 128).toInt();
+  _resolveQueue();
 }
 
 void _downloadIsolateRoutine(SendPort sendPort) {

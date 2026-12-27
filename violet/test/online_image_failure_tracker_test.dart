@@ -45,4 +45,42 @@ void main() {
 
     expect(tracker.retryablePages(pageCount: 5, hasUrl: (_) => true), [3]);
   });
+
+  test(
+    'priorityIndex retries tapped page first, then closest upcoming pages',
+    () {
+      final tracker = OnlineImageFailureTracker();
+      for (final index in [1, 4, 5, 6, 7, 10]) {
+        tracker.markFailed(index);
+      }
+
+      expect(
+        tracker.retryablePages(
+          pageCount: 12,
+          hasUrl: (_) => true,
+          priorityIndex: 5,
+        ),
+        [5, 6, 4, 7, 1, 10],
+      );
+    },
+  );
+
+  test(
+    'priorityIndex still orders nearby pages when tapped index is not failed',
+    () {
+      final tracker = OnlineImageFailureTracker();
+      for (final index in [0, 3, 7, 9]) {
+        tracker.markFailed(index);
+      }
+
+      expect(
+        tracker.retryablePages(
+          pageCount: 10,
+          hasUrl: (_) => true,
+          priorityIndex: 5,
+        ),
+        [7, 3, 9, 0],
+      );
+    },
+  );
 }

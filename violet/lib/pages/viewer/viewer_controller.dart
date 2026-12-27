@@ -1,6 +1,7 @@
 // This source code is a part of Project Violet.
 // Copyright (C) 2020-2024. violet-team. Licensed under the Apache-2.0 License.
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:cached_network_image/cached_network_image.dart';
@@ -11,6 +12,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_typeahead/flutter_typeahead.dart';
 import 'package:get/get.dart';
+import 'package:violet/component/eh/eh_provider.dart';
 import 'package:violet/component/hitomi/hitomi_provider.dart';
 import 'package:violet/component/hitomi/message_search.dart';
 import 'package:violet/log/log.dart';
@@ -23,6 +25,7 @@ import 'package:violet/pages/viewer/others/scrollable_positioned_list/scrollable
 import 'package:violet/pages/viewer/viewer_page_provider.dart';
 import 'package:violet/server/violet.dart';
 import 'package:violet/settings/settings.dart';
+import 'package:violet/thread/semaphore.dart';
 import 'package:violet/widgets/article_item/image_provider_manager.dart';
 
 enum ViewType { vertical, horizontal }
@@ -93,7 +96,9 @@ class ViewerController extends GetxController {
   late final visiblePageRecovery = VisibleOnlinePageRecovery(
     stagedImageRetries: provider.provider is HitomiImageProvider,
   );
+  bool _lookaheadPrecacheInFlight = false;
   bool get isRefreshingImages => _imageRetries.isBusy;
+  bool get isLookaheadPrecaching => _lookaheadPrecacheInFlight;
 
   /// these are used on overlay
   var overlay = false.obs;
@@ -260,11 +265,14 @@ class ViewerController extends GetxController {
   }
 
   Future<void> _loadPage(int index) async {
+    final source = provider.provider!;
     if (headerCache[index] == null) {
-      headerCache[index] = await provider.provider!.getHeader(index);
+      headerCache[index] = await source.getHeader(index);
     }
     if (urlCache[index] == null) {
-      final url = await provider.provider!.getImageUrl(index);
+      final url = source is EHentaiImageProvider
+          ? await source.getImageUrl(index, priority: Priority.urgent)
+          : await source.getImageUrl(index);
       if (url.trim().isEmpty) {
         throw StateError('Image URL is empty for page $index');
       }
@@ -355,7 +363,9 @@ class ViewerController extends GetxController {
   }
 
   /// Automatic recovery handles visible failures and confirmed failed Hitomi
-  /// pages just ahead of the reader. Only one request runs at a time.
+  /// pages just ahead of the reader. Only one request runs at a time, and
+  /// off-screen precache downloads run outside the manual retry lock so user
+  /// retry taps are never stalled by background lookahead traffic.
   Future<bool> retryVisibleImage(
     VisiblePageRetry retry, {
     BuildContext? precacheContext,
@@ -369,13 +379,15 @@ class ViewerController extends GetxController {
       return false;
     }
 
-    return _imageRetries.tryAutomatic(() async {
+    var shouldPrecache = false;
+    final accepted = await _imageRetries.tryAutomatic(() async {
       // Do not consume a limited automatic retry while the manual retry
       // coordinator is busy or after another request finished this image.
       if (!onSession.value || isImageLoaded[index]) return;
       if (precacheContext != null &&
           (!Settings.hitomiNearbyFailedImageRecovery.value ||
-              !failedOnlineImages.isFailed(index))) {
+              !failedOnlineImages.isFailed(index) ||
+              _lookaheadPrecacheInFlight)) {
         return;
       }
       visiblePageRecovery.beginAutomaticRetry(retry, DateTime.now());
@@ -387,16 +399,32 @@ class ViewerController extends GetxController {
           Settings.hitomiNearbyFailedImageRecovery.value &&
           imgKeys[index].currentState == null &&
           !isImageLoaded[index]) {
-        await _precacheRecoveredHitomiImage(precacheContext, index);
+        shouldPrecache = true;
+        _lookaheadPrecacheInFlight = true;
       }
     });
+
+    if (accepted && shouldPrecache && precacheContext != null) {
+      unawaited(
+        _precacheRecoveredHitomiImage(precacheContext, index).whenComplete(() {
+          _lookaheadPrecacheInFlight = false;
+        }),
+      );
+    }
+    return accepted;
   }
 
   Future<void> _precacheRecoveredHitomiImage(
     BuildContext context,
     int index,
   ) async {
-    if (!context.mounted || !onSession.value) return;
+    if (!context.mounted ||
+        !onSession.value ||
+        !Settings.hitomiNearbyFailedImageRecovery.value ||
+        imgKeys[index].currentState != null ||
+        isImageLoaded[index]) {
+      return;
+    }
     final url = urlCache[index]?.value;
     final header = headerCache[index];
     if (url == null || header == null) return;
@@ -448,8 +476,9 @@ class ViewerController extends GetxController {
     }
   }
 
-  /// The purple refresh button retries all currently confirmed image failures.
-  Future<void> refreshFailedImages() async {
+  /// The purple refresh button retries all currently confirmed image failures,
+  /// starting with the page the user tapped and its closest neighbors.
+  Future<void> refreshFailedImages({int? priorityIndex}) async {
     final source = provider.provider;
     if (!provider.useProvider || source == null) return;
 
@@ -458,13 +487,14 @@ class ViewerController extends GetxController {
       final failedPages = failedOnlineImages.retryablePages(
         pageCount: maxPage,
         hasUrl: (index) => urlCache[index] != null,
+        priorityIndex: priorityIndex,
       );
       if (failedPages.isEmpty) return;
 
       if (source.isRefreshable()) {
         try {
           // Hitomi can refresh its gallery URLs once for the entire batch.
-          await source.refresh();
+          await source.refresh().timeout(const Duration(seconds: 8));
         } catch (error, stackTrace) {
           Logger.warning(
             '[viewer-refresh-failed-images] Provider refresh failed: '
@@ -503,6 +533,11 @@ class ViewerController extends GetxController {
         url = automatic.type == VisiblePageRetryType.imageWithRefreshedUrl
             ? await source.refreshImageUrlForAutomaticRetry(index, oldUrl)
             : oldUrl;
+      } else if (source is EHentaiImageProvider) {
+        url = await source.getImageUrlForRetry(
+          index,
+          priority: Priority.urgent,
+        );
       } else {
         url = await source.getImageUrlForRetry(index);
       }
@@ -543,12 +578,16 @@ class ViewerController extends GetxController {
         articleId,
         isImageLoaded.map((element) => !element).toList(),
       );
+      final source = provider.provider!;
       for (var i = 0; i < isImageLoaded.length; i++) {
         if (!isImageLoaded[i]) {
+          final url = source is EHentaiImageProvider
+              ? await source.getImageUrl(i, priority: Priority.urgent)
+              : await source.getImageUrl(i);
           if (urlCache[i] == null) {
-            urlCache[i] = RxString(await provider.provider!.getImageUrl(i));
+            urlCache[i] = RxString(url);
           } else {
-            urlCache[i]!.value = await provider.provider!.getImageUrl(i);
+            urlCache[i]!.value = url;
           }
         }
       }

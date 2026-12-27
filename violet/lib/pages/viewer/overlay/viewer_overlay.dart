@@ -29,6 +29,7 @@ import 'package:violet/pages/viewer/overlay/viewer_thumbnails.dart';
 import 'package:violet/pages/viewer/viewer_controller.dart';
 import 'package:violet/pages/viewer/viewer_page_provider.dart';
 import 'package:violet/settings/settings.dart';
+import 'package:violet/thread/semaphore.dart';
 import 'package:violet/variables.dart';
 import 'package:violet/widgets/article_item/image_provider_manager.dart';
 import 'package:violet/widgets/toast.dart';
@@ -313,7 +314,10 @@ class _ViewerOverlayState extends State<ViewerOverlay> {
         final qr = search.results.first;
 
         if (!ProviderManager.isExists(qr.id())) {
-          await HentaiManager.getImageProvider(qr).then((value) async {
+          await HentaiManager.getImageProvider(
+            qr,
+            priority: Priority.urgent,
+          ).then((value) async {
             ProviderManager.insert(qr.id(), value);
           });
         }

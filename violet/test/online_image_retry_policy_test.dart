@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:extended_image/extended_image.dart';
 import 'package:flutter/painting.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:violet/component/eh/eh_provider.dart';
@@ -34,6 +35,17 @@ void main() {
       final policy = onlineImageRetryPolicy(provider);
       expect(policy.retries, 6);
       expect(policy.interval, const Duration(milliseconds: 500));
+
+      final imageProvider = onlineViewerImageProvider(
+        provider,
+        'https://example.test/eh.jpg',
+        cache: false,
+      );
+      expect(imageProvider, isA<ExtendedNetworkImageProvider>());
+      final networkProvider = imageProvider as ExtendedNetworkImageProvider;
+      expect(networkProvider.retries, 6);
+      expect(networkProvider.timeRetry, const Duration(milliseconds: 500));
+      expect(networkProvider.timeLimit, isNotNull);
     });
   }
 
@@ -50,13 +62,25 @@ void main() {
     );
     final uri = Uri.parse('https://example.test/image.png');
 
-    Future<void> loadImage(List<int> statuses, List<Uri> requests) async {
-      debugNetworkImageHttpClientProvider = () =>
-          _ImageClient(statuses, requests);
+    Future<void> loadImage(
+      List<int> statuses,
+      List<Uri> requests, {
+      Duration? interval,
+      Duration? requestTimeout,
+      Duration? receiveTimeout,
+      Duration? notFoundRetryDelay,
+      HttpClient Function()? clientFactory,
+    }) async {
+      debugNetworkImageHttpClientProvider =
+          clientFactory ?? () => _ImageClient(statuses, requests);
       final provider = onlineViewerImageProvider(
         hitomi,
         uri.toString(),
         cache: false,
+        interval: interval,
+        requestTimeout: requestTimeout,
+        receiveTimeout: receiveTimeout,
+        notFoundRetryDelay: notFoundRetryDelay,
       );
       final completer = Completer<void>();
       final stream = provider.resolve(ImageConfiguration.empty);
@@ -76,14 +100,18 @@ void main() {
 
     test('retries the same URL after a 404 until the image loads', () async {
       final requests = <Uri>[];
-      await loadImage([404, 404, 200], requests);
+      await loadImage(
+        [404, 404, 200],
+        requests,
+        notFoundRetryDelay: Duration.zero,
+      );
       expect(requests, List.filled(3, uri));
     });
 
     test('gives up after 20 retries of a persistent 404', () async {
       final requests = <Uri>[];
       await expectLater(
-        loadImage([404], requests),
+        loadImage([404], requests, notFoundRetryDelay: Duration.zero),
         throwsA(
           isA<NetworkImageLoadException>().having(
             (error) => error.statusCode,
@@ -98,7 +126,7 @@ void main() {
     test('stops on an HTTP failure other than 404', () async {
       final requests = <Uri>[];
       await expectLater(
-        loadImage([404, 403], requests),
+        loadImage([404, 403], requests, notFoundRetryDelay: Duration.zero),
         throwsA(
           isA<NetworkImageLoadException>().having(
             (error) => error.statusCode,
@@ -109,6 +137,52 @@ void main() {
       );
       expect(requests, List.filled(2, uri));
     });
+
+    test('retries transient 503 and 429 responses until image loads', () async {
+      final requests = <Uri>[];
+      await loadImage(
+        [503, 429, 502, 200],
+        requests,
+        interval: const Duration(milliseconds: 1),
+      );
+      expect(requests, List.filled(4, uri));
+    });
+
+    test('gives up after bounded retries on persistent 503', () async {
+      final requests = <Uri>[];
+      await expectLater(
+        loadImage([503], requests, interval: const Duration(milliseconds: 1)),
+        throwsA(
+          isA<NetworkImageLoadException>().having(
+            (error) => error.statusCode,
+            'statusCode',
+            503,
+          ),
+        ),
+      );
+      expect(requests, List.filled(7, uri));
+    });
+
+    test(
+      'aborts stalled requests and stops after bounded timeout retries',
+      () async {
+        final requests = <Uri>[];
+        var abortCount = 0;
+        await expectLater(
+          loadImage(
+            const [],
+            requests,
+            interval: const Duration(milliseconds: 1),
+            requestTimeout: const Duration(milliseconds: 15),
+            clientFactory: () =>
+                _HangingClient(requests, onAbort: () => abortCount++),
+          ),
+          throwsA(isA<TimeoutException>()),
+        );
+        expect(requests, List.filled(4, uri));
+        expect(abortCount, 4);
+      },
+    );
   });
 }
 
@@ -125,6 +199,33 @@ class _ImageClient extends Fake implements HttpClient {
         : statuses.last;
     requests.add(url);
     return _ImageRequest(status);
+  }
+}
+
+class _HangingClient extends Fake implements HttpClient {
+  _HangingClient(this.requests, {required this.onAbort});
+
+  final List<Uri> requests;
+  final void Function() onAbort;
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async {
+    requests.add(url);
+    return _HangingRequest(onAbort);
+  }
+}
+
+class _HangingRequest extends Fake implements HttpClientRequest {
+  _HangingRequest(this.onAbort);
+
+  final void Function() onAbort;
+
+  @override
+  Future<HttpClientResponse> close() => Completer<HttpClientResponse>().future;
+
+  @override
+  void abort([Object? exception, StackTrace? stackTrace]) {
+    onAbort();
   }
 }
 
