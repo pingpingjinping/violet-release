@@ -12,10 +12,17 @@ import 'package:violet/script/script_manager.dart';
 class HitomiImageProvider extends VioletImageProvider {
   ImageList imageList;
   String id;
+  final Future<String?> Function(String id) _getGalleryInfoRaw;
   Future<void>? _pendingAutomaticRefresh;
+  Future<void>? _pendingHeightLoad;
   DateTime? _lastAutomaticRefresh;
 
-  HitomiImageProvider(this.imageList, this.id);
+  HitomiImageProvider(
+    this.imageList,
+    this.id, {
+    Future<String?> Function(String id)? getGalleryInfoRaw,
+  }) : _getGalleryInfoRaw =
+           getGalleryInfoRaw ?? ScriptManager.getGalleryInfoRaw;
 
   @override
   Future<void> init() async {}
@@ -62,12 +69,27 @@ class HitomiImageProvider extends VioletImageProvider {
 
   @override
   Future<double> getEstimatedImageHeight(int page, double baseWidth) async {
+    if (page < 0 || page >= imageList.urls.length) {
+      return -1;
+    }
+
+    // Reuse exact page dimensions already parsed from galleryinfo instead of
+    // fetching and decoding a separate thumbnail for every viewed page.
+    final sizes = imageList.imageSizes;
+    if (sizes != null && page < sizes.length) {
+      final size = sizes[page];
+      if (size != null && size.$1 > 0 && size.$2 > 0) {
+        return size.$2 * baseWidth / size.$1;
+      }
+    }
+
     if (imageList.smallThumbnails == null ||
         imageList.smallThumbnails!.length <= page) {
       return -1;
     }
 
-    if (_estimatedCache == null) {
+    if (_estimatedCache == null ||
+        _estimatedCache!.length != imageList.smallThumbnails!.length) {
       _estimatedCache = List<double>.filled(
         imageList.smallThumbnails!.length,
         0,
@@ -81,7 +103,7 @@ class HitomiImageProvider extends VioletImageProvider {
       imageList.smallThumbnails![page],
       headers: header,
     )).bodyBytes;
-    var thumbSize;
+    Size? thumbSize;
 
     try {
       thumbSize = ImageSizeGetter.getSize(MemoryInput(image));
@@ -92,7 +114,8 @@ class HitomiImageProvider extends VioletImageProvider {
     // w1:h1=w2:h2
     // w1h2=h1w2
     // h2=h1w2/w1
-    return _estimatedCache![page] = thumbSize != null
+    return _estimatedCache![page] =
+        thumbSize != null && thumbSize.width > 0 && thumbSize.height > 0
         ? thumbSize.height * baseWidth / thumbSize.width
         : -1;
   }
@@ -157,6 +180,7 @@ class HitomiImageProvider extends VioletImageProvider {
     imageList = next;
     _heightCache = null;
     _estimatedCache = null;
+    _pendingHeightLoad = null;
   }
 
   @override
@@ -182,24 +206,70 @@ class HitomiImageProvider extends VioletImageProvider {
 
   @override
   Future<double> getOriginalImageHeight(int page) async {
-    if (_heightCache == null) {
-      _heightCache = List<double>.filled(imageList.smallThumbnails!.length, 0);
-    } else if (_heightCache![page] != 0) {
-      return _heightCache![page];
-    }
-
-    final info = await ScriptManager.getGalleryInfoRaw(id);
-    if (info == null) {
-      _heightCache = List<double>.filled(imageList.smallThumbnails!.length, -1);
+    if (page < 0 || page >= imageList.urls.length) {
       return -1;
     }
 
-    final json = jsonDecode(info.split('var galleryinfo = ')[1].split(';')[0]);
-
-    for (final file in json['files']) {
-      _heightCache![page] = file['height'].toDouble();
+    final sizes = imageList.imageSizes;
+    if (sizes != null && page < sizes.length) {
+      final size = sizes[page];
+      if (size != null && size.$2 > 0) {
+        return size.$2.toDouble();
+      }
     }
 
+    final pageCount = imageList.urls.length;
+    if (_heightCache != null && _heightCache!.length == pageCount) {
+      return _heightCache![page];
+    }
+
+    await (_pendingHeightLoad ??= _loadOriginalHeights(pageCount).whenComplete(
+      () {
+        _pendingHeightLoad = null;
+      },
+    ));
+    if (_heightCache == null || page >= _heightCache!.length) {
+      return -1;
+    }
     return _heightCache![page];
+  }
+
+  Future<void> _loadOriginalHeights(int pageCount) async {
+    final heights = List<double>.filled(pageCount, -1);
+    final info = await _getGalleryInfoRaw(id);
+    if (info == null) {
+      _heightCache = heights;
+      return;
+    }
+
+    try {
+      final content = info
+          .replaceFirst('var galleryinfo = ', '')
+          .replaceFirst(RegExp(r';\s*$'), '');
+      final json = jsonDecode(content);
+      final files = json is Map<String, dynamic> ? json['files'] : null;
+      if (files is List) {
+        var index = 0;
+        for (final file in files) {
+          if (file is! Map) continue;
+          final hash = file['hash'];
+          if (hash is String && hash.isEmpty) continue;
+          if (index >= pageCount) break;
+          final height = file['height'];
+          final parsed = height is num
+              ? height.toDouble()
+              : height is String
+              ? double.tryParse(height.trim())
+              : null;
+          if (parsed != null && parsed > 0) {
+            heights[index] = parsed;
+          }
+          index++;
+        }
+      }
+    } catch (_) {
+      // Leave unknown heights at -1 instead of failing viewer layout.
+    }
+    _heightCache = heights;
   }
 }

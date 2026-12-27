@@ -251,23 +251,6 @@ class HitomiImageResolver {
           smallThumbnails: [],
         );
       }
-      final ggText = ggResponse.body;
-
-      final bMatch = RegExp(r"b:\s*'([^']+)'").firstMatch(ggText);
-      final bValue = bMatch?.group(1) ?? '';
-
-      final mList = RegExp(
-        r'case (\d+):',
-      ).allMatches(ggText).map((m) => m.group(1)!).toSet();
-
-      int o1 = 0;
-      int o2 = 1;
-      final oMatches = RegExp(r'o = (\d+)').allMatches(ggText);
-      if (oMatches.isNotEmpty) {
-        o1 = int.parse(oMatches.first.group(1) ?? '0');
-        o2 = int.parse(oMatches.last.group(1) ?? '1');
-      }
-
       final galResponse = await http.get(
         'https://ltn.$baseDomain/galleries/$galleryId.js',
       );
@@ -279,68 +262,116 @@ class HitomiImageResolver {
         );
       }
 
-      final content = galResponse.body.replaceFirst('var galleryinfo = ', '');
-      final Map<String, dynamic> data = json.decode(content);
-      final List<dynamic> files = data['files'] ?? [];
-
-      final imageUrls = <String>[];
-      final bigThumbnailUrls = <String>[];
-      final smallThumbnailUrls = <String>[];
-
-      final imageDomain = useAvif ? 'a' : 'w';
-      final imageExt = useAvif ? 'avif' : 'webp';
-      final bigThumbnailPath = useAvif ? 'avifbigtn' : 'webpbigtn';
-      final smallThumbnailPath = useAvif ? 'avifsmallsmalltn' : 'webpsmalltn';
-
-      for (final file in files) {
-        final hash = file['hash'] as String;
-        if (hash.isEmpty) continue;
-
-        final part =
-            hash[hash.length - 1] +
-            hash[hash.length - 3] +
-            hash[hash.length - 2];
-        final s = int.parse(part, radix: 16).toString();
-
-        final isModern = mList.contains(s);
-        final node = isModern ? o2 : o1;
-        final serverNum = node + 1;
-
-        imageUrls.add(
-          'https://$imageDomain$serverNum.$baseDomain/'
-          '$bValue$s/$hash.$imageExt',
-        );
-
-        final thumbnailDomain = serverNum == 1 ? 'atn' : 'btn';
-        final secondPath = hash.substring(hash.length - 1);
-        final thirdPath = hash.substring(hash.length - 3, hash.length - 1);
-
-        bigThumbnailUrls.add(
-          'https://$thumbnailDomain.$baseDomain/'
-          '$bigThumbnailPath/$secondPath/$thirdPath/$hash.$imageExt',
-        );
-        smallThumbnailUrls.add(
-          'https://$thumbnailDomain.$baseDomain/'
-          '$smallThumbnailPath/$secondPath/$thirdPath/$hash.$imageExt',
-        );
-      }
-
-      return ImageList(
-        urls: imageUrls,
-        bigThumbnails: bigThumbnailUrls,
-        smallThumbnails: smallThumbnailUrls,
-        galleryMetadata: {
-          'id': data['id'],
-          'language': data['language'],
-          'pages': files.length,
-          'artists': data['artists'],
-          'groups': data['groups'],
-        },
+      return parseImageList(
+        ggText: ggResponse.body,
+        galleryJs: galResponse.body,
+        useAvif: useAvif,
       );
     } catch (e) {
       print('[Hitomi Resolver] 에러: $e');
       return const ImageList(urls: [], bigThumbnails: [], smallThumbnails: []);
     }
+  }
+
+  static ImageList parseImageList({
+    required String ggText,
+    required String galleryJs,
+    bool useAvif = false,
+  }) {
+    final bMatch = RegExp(r"b:\s*'([^']+)'").firstMatch(ggText);
+    final bValue = bMatch?.group(1) ?? '';
+
+    final mList = RegExp(
+      r'case (\d+):',
+    ).allMatches(ggText).map((m) => m.group(1)!).toSet();
+
+    int o1 = 0;
+    int o2 = 1;
+    final oMatches = RegExp(r'o = (\d+)').allMatches(ggText);
+    if (oMatches.isNotEmpty) {
+      o1 = int.parse(oMatches.first.group(1) ?? '0');
+      o2 = int.parse(oMatches.last.group(1) ?? '1');
+    }
+
+    final content = galleryJs
+        .replaceFirst('var galleryinfo = ', '')
+        .replaceFirst(RegExp(r';\s*$'), '');
+    final Map<String, dynamic> data = json.decode(content);
+    final List<dynamic> files = data['files'] ?? [];
+
+    final imageUrls = <String>[];
+    final bigThumbnailUrls = <String>[];
+    final smallThumbnailUrls = <String>[];
+    final imageSizes = <(int, int)?>[];
+
+    final imageDomain = useAvif ? 'a' : 'w';
+    final imageExt = useAvif ? 'avif' : 'webp';
+    final bigThumbnailPath = useAvif ? 'avifbigtn' : 'webpbigtn';
+    final smallThumbnailPath = useAvif ? 'avifsmallsmalltn' : 'webpsmalltn';
+
+    for (final file in files) {
+      if (file is! Map) continue;
+      final hash = file['hash'];
+      if (hash is! String || hash.isEmpty) continue;
+
+      final part =
+          hash[hash.length - 1] + hash[hash.length - 3] + hash[hash.length - 2];
+      final s = int.parse(part, radix: 16).toString();
+
+      final isModern = mList.contains(s);
+      final node = isModern ? o2 : o1;
+      final serverNum = node + 1;
+
+      imageUrls.add(
+        'https://$imageDomain$serverNum.$baseDomain/'
+        '$bValue$s/$hash.$imageExt',
+      );
+
+      final thumbnailDomain = serverNum == 1 ? 'atn' : 'btn';
+      final secondPath = hash.substring(hash.length - 1);
+      final thirdPath = hash.substring(hash.length - 3, hash.length - 1);
+
+      bigThumbnailUrls.add(
+        'https://$thumbnailDomain.$baseDomain/'
+        '$bigThumbnailPath/$secondPath/$thirdPath/$hash.$imageExt',
+      );
+      smallThumbnailUrls.add(
+        'https://$thumbnailDomain.$baseDomain/'
+        '$smallThumbnailPath/$secondPath/$thirdPath/$hash.$imageExt',
+      );
+      imageSizes.add(parseImageDimensions(file));
+    }
+
+    return ImageList(
+      urls: imageUrls,
+      bigThumbnails: bigThumbnailUrls,
+      smallThumbnails: smallThumbnailUrls,
+      imageSizes: imageSizes,
+      galleryMetadata: {
+        'id': data['id'],
+        'language': data['language'],
+        'pages': files.length,
+        'artists': data['artists'],
+        'groups': data['groups'],
+      },
+    );
+  }
+
+  static (int, int)? parseImageDimensions(dynamic file) {
+    if (file is! Map) return null;
+    final width = _parsePositiveInt(file['width']);
+    final height = _parsePositiveInt(file['height']);
+    if (width == null || height == null) return null;
+    return (width, height);
+  }
+
+  static int? _parsePositiveInt(dynamic value) {
+    final parsed = value is num
+        ? value.toInt()
+        : value is String
+        ? int.tryParse(value.trim())
+        : null;
+    return parsed != null && parsed > 0 ? parsed : null;
   }
 
   static Future<List<String>> getImages(
